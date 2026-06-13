@@ -1,0 +1,346 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sero
+
+---
+
+# ==========================================
+# Database Persistence (SQL & NoSQL PVCs)
+# ==========================================
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-pvc
+  namespace: sero
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mongodb-pvc
+  namespace: sero
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+
+---
+
+# ==========================================
+# ConfigMap & Secrets (Environment Settings)
+# ==========================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sero-config
+  namespace: sero
+data:
+  MONGODB_DB_NAME: "sero_logs"
+  RATE_LIMIT_REQUESTS: "100"
+  RATE_LIMIT_WINDOW_SECONDS: "60"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sero-secret
+  namespace: sero
+type: Opaque
+data:
+  # Base64 encoded strings
+  SECRET_KEY: c2Vyb19zdXBlcl9zZWNyZXRfa2V5X2Zvcl9rOHM= # sero_super_secret_key_for_k8s
+  DATABASE_URL: cG9zdGdyZXNxbDovL3Bvc3RncmVzOnBvc3RncmVzcGFzc3dvcmRAZGI6NTQzMi9zZXJvX2Ri # postgresql://postgres:postgrespassword@db:5432/sero_db
+  MONGODB_URI: bW9uZ29kYjovL25vc3FsOjI3MDE3 # mongodb://nosql:27017
+  REDIS_URL: cmVkaXM6Ly9yZWRpczo2Mzc5 # redis://redis:6379
+
+---
+
+# ==========================================
+# Relational DB (PostgreSQL) Service
+# ==========================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: db
+  namespace: sero
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: db
+  template:
+    metadata:
+      labels:
+        app: db
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:15-alpine
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: "sero_db"
+            - name: POSTGRES_USER
+              value: "postgres"
+            - name: POSTGRES_PASSWORD
+              value: "postgrespassword"
+          volumeMounts:
+            - name: db-storage
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: db-storage
+          persistentVolumeClaim:
+            claimName: postgres-pvc
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: sero
+spec:
+  ports:
+    - port: 5432
+  selector:
+    app: db
+
+---
+
+# ==========================================
+# NoSQL DB (MongoDB) Service
+# ==========================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nosql
+  namespace: sero
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nosql
+  template:
+    metadata:
+      labels:
+        app: nosql
+    spec:
+      containers:
+        - name: mongodb
+          image: mongo:6.0
+          ports:
+            - containerPort: 27017
+          volumeMounts:
+            - name: mongo-storage
+              mountPath: /data/db
+      volumes:
+        - name: mongo-storage
+          persistentVolumeClaim:
+            claimName: mongodb-pvc
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nosql
+  namespace: sero
+spec:
+  ports:
+    - port: 27017
+  selector:
+    app: nosql
+
+---
+
+# ==========================================
+# Caching Store (Redis) Service
+# ==========================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: sero
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          ports:
+            - containerPort: 6379
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: sero
+spec:
+  ports:
+    - port: 6379
+  selector:
+    app: redis
+
+---
+
+# ==========================================
+# Python API (FastAPI Backend) Service
+# ==========================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: sero
+spec:
+  replicas: 2 # Scale base count
+  selector:
+    matchLabels:
+      app: backend
+  template:
+    metadata:
+      labels:
+        app: backend
+    spec:
+      containers:
+        - name: backend
+          image: sero-backend:latest
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: sero-config
+            - secretRef:
+                name: sero-secret
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: sero
+spec:
+  ports:
+    - port: 8000
+  selector:
+    app: backend
+
+---
+
+# ==========================================
+# Horizontal Pod Autoscaling (HPA)
+# ==========================================
+apiVersion: autoscaling/v1
+kind: HorizontalPodAutoscaler
+metadata:
+  name: backend-hpa
+  namespace: sero
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: backend
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 80
+
+---
+
+# ==========================================
+# Next.js Frontend Web Service
+# ==========================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: sero
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+    spec:
+      containers:
+        - name: frontend
+          image: sero-frontend:latest
+          ports:
+            - containerPort: 3000
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "300m"
+              memory: "256Mi"
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: sero
+spec:
+  ports:
+    - port: 3000
+  selector:
+    app: frontend
+
+---
+
+# ==========================================
+# Ingress Controller Routing
+# ==========================================
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sero-ingress
+  namespace: sero
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+spec:
+  rules:
+    - host: sero.gov
+      http:
+        paths:
+          # Route UI requests
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  number: 3000
+          # Route API endpoints
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: backend
+                port:
+                  number: 8000
